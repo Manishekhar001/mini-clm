@@ -12,7 +12,10 @@ wheels/
 
 # README.md
 
-data/*
+# data/*
+export_weights.py
 
 commands.txt
 hf_upload/*
+
+*.jsonl
