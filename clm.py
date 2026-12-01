@@ -358,6 +358,12 @@ class Scorer:
         self.heads = {}                                         # stage -> (state head, action head, scale)
         for stage in stages:
             path = ckpt_path(stage)
+            if stage == "independent":
+                self.readout = torch.load(path, map_location="cpu", weights_only=True)
+                if (self.readout.get("arch"), self.readout.get("model"), self.readout.get("recipe")) != (
+                        "independent-readout-v1", MODEL_NAME, RECIPE_ID):
+                    raise ValueError("Independent readout weights do not match this embedding recipe.")
+                path = ckpt_path("post")
             if not os.path.exists(path):
                 print(f"(stage '{stage}' skipped: {path} not found. Run: python 4_train.py --stage {stage})")
                 continue
@@ -382,9 +388,16 @@ class Scorer:
         """state: text (or a list of {"role", "content"} messages). options: list of texts.
         Returns {stage: [probability of each option, in the order given]}. Each list adds up to 1."""
         state_vec = self.state_vectors([state])
-        option_vecs = self.action_vectors(list(options))
+        options = list(options)
+        option_vecs = self.action_vectors(options)
         result = {}
         for stage, (state_head, action_head, scale) in self.heads.items():
+            if stage == "independent":
+                from independent_readout import rank_many
+                logits, = rank_many(self, [state], list(options), [list(range(len(option_vecs)))],
+                                    state_vec, option_vecs, state_head(state_vec), action_head(option_vecs))
+                result[stage] = logits.softmax(-1).tolist()
+                continue
             scores = scale * (state_head(state_vec) @ action_head(option_vecs).T)   # cosine x scale
             result[stage] = torch.softmax(scores, dim=-1)[0].tolist()                # one probability per option
         return result

@@ -135,6 +135,11 @@ def predict(scorer, cases):
     for name, (state_head, action_head) in systems.items():
         zs = S if state_head is None else state_head(S)
         za = A if action_head is None else action_head(A)
+        if name == "after 'independent'":
+            from independent_readout import rank_many
+            scores = rank_many(scorer, [c["state"] for c in cases], texts, option_rows, S, A, zs, za)
+            predictions[name] = [int(row.argmax()) for row in scores]
+            continue
         predictions[name] = [int((za[rows] @ zs[i]).argmax()) for i, rows in enumerate(option_rows)]
     return predictions
 
@@ -175,13 +180,15 @@ def main():
     parser.add_argument("--bench", choices=[*BENCHMARKS, "all"], default="all")
     parser.add_argument("--limit", type=int, default=1000, help="random questions per benchmark (0 = all of them)")
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--stage", choices=["pre", "mid", "post", "all"], default="all",
-                        help="which trained heads to test (default: all that exist)")
+    parser.add_argument("--stage", choices=["pre", "mid", "post", "post_probe", "post_margin", "independent", "all"], nargs="+", default=["all"],
+                        help="stages to compare on the same questions; all selects the original pre, mid and post")
     parser.add_argument("--baselines", choices=["none", "ll", "embedders", "all"], default="all",
                         help="extra rows to compare against: Qwen log-likelihood (ll), ready-made embedders, both (all), or none")
     args = parser.parse_args()
 
-    scorer = clm.Scorer(("pre", "mid", "post") if args.stage == "all" else (args.stage,))
+    stages = tuple(dict.fromkeys(stage for name in args.stage
+                                 for stage in (("pre", "mid", "post") if name == "all" else (name,))))
+    scorer = clm.Scorer(stages)
     names = list(BENCHMARKS) if args.bench == "all" else [args.bench]
     baseline_names = baselines.parse(args.baselines)
     results = {name: run_benchmark(name, scorer, args.limit, args.seed, baseline_names) for name in names}
