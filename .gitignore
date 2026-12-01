@@ -16,3 +16,4 @@ data/*
 
 commands.txt
 hf_upload/*
+weights_json/*.full.json
