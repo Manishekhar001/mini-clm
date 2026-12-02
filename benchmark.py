@@ -39,6 +39,7 @@ Run:
 """
 import argparse
 import math
+import os
 import random
 
 import numpy as np
@@ -166,6 +167,14 @@ def run_benchmark(name, scorer, limit, seed, baseline_names):
     rows.append(("most common position", sum(a == common for a in answers)))
     all_preds = predict(scorer, cases)
     all_preds.update(baselines.predict(cases, scorer.tok, baseline_names))   # the SAME questions for every row
+
+    # Save one 0/1 per question for every system, so paired_test.py can compare them question by question.
+    correct_by_system = {"longest option": np.array([int(p == a) for p, a in zip(longest, answers)]),
+                         "most common position": np.array([int(a == common) for a in answers])}
+    for system, preds in all_preds.items():
+        correct_by_system[system] = np.array([int(p == a) for p, a in zip(preds, answers)])
+    os.makedirs("results", exist_ok=True)
+    np.savez(os.path.join("results", f"correct_{name}.npz"), **correct_by_system)
     for system, preds in all_preds.items():
         rows.append((system, sum(p == a for p, a in zip(preds, answers))))
 
