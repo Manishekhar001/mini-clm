@@ -26,7 +26,7 @@ program_*
 post_margin_comparison.csv
 
 heads_post_*
-heads_independent.pt
+# heads_independent.pt
 
 paired_test.py
 results/*
