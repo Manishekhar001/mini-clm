@@ -227,21 +227,13 @@ def benchmark_section():
     return ("Accuracy on public multiple-choice benchmarks (random questions, the same ones for every row; "
             f"questions per benchmark - {n_text}). With about 1000 questions one number has a margin of roughly +/-3 points, so "
             "gaps of a few points are noise. `paired_test.py` compares two rows question by question.\n\n"
-            + "\n".join(lines) + "\n\n"
-            "The model in this repo is the `after 'independent'` row. The other `after ...` rows are earlier stages, shown for comparison.\n\n"
-            "How to read it (for the 1000-question, seed-0 run; re-check with `paired_test.py` if you re-run):\n"
-            "- Training adds real signal over the raw Qwen vectors on BoolQ, ARC-Easy and CommonsenseQA.\n"
-            "- Ready-made small embedders (bge-small, all-MiniLM) are about as good on RACE, ARC-Easy and CommonsenseQA; "
-            "the trained model is clearly better only on BoolQ.\n"
-            "- RACE and ARC-Challenge: nothing separates from chance or from each other.\n"
-            "- These are general-knowledge questions, not what the model was trained for (choosing an action for a situation), "
-            "so treat them as a check on what transfers.\n")
+            + "\n".join(lines) + "\n")
 
 
 def usage_section(repo, default_stage, stages):
     if len(stages) > 1:
-        stage_lines = (f"model.rank(..., stage=\"{stages[0]}\")                  # a specific stage\n"
-                       "model.rank(..., stage=\"all\")                   # {stage: probabilities} for every stage\n")
+        stage_lines = (f"model.rank(question, options, stage=\"{stages[0]}\")                  # a specific stage\n"
+                       "model.rank(question, options, stage=\"all\")                   # {stage: probabilities} for every stage\n")
     else:
         stage_lines = ""
     return ("```python\n"
@@ -251,10 +243,12 @@ def usage_section(repo, default_stage, stages):
             "tok = AutoTokenizer.from_pretrained(repo)\n"
             "model = AutoModel.from_pretrained(repo, trust_remote_code=True, dtype=torch.bfloat16).to(\"cuda\").eval()\n"
             "model.set_tokenizer(tok)\n\n"
-            "probs = model.rank(\"Question: What is the capital of Japan?\", [\"Tokyo\", \"Osaka\", \"Paris\"])\n"
+            "question = \"Question: What is the capital of Japan?\"\n"
+            "options = [\"Tokyo\", \"Osaka\", \"Paris\"]\n"
+            "probs = model.rank(question, options)\n"
             f"print(probs)                                  # one probability per option (stage '{default_stage}')\n"
             + stage_lines +
-            "model.rank_many(situations, options_lists)     # many situations at once\n"
+            "model.rank_many([question], [options])     # many situations at once\n"
             "```\n\n"
             f"Stage in this model: {', '.join(f'`{s}`' for s in stages)}"
             + (" (it is built on the `post` heads, which are stored inside the weights). " if stages == ["independent"] else ". ") +

@@ -1,58 +1,72 @@
 # Mini CLM
 
-A small, from-scratch implementation of a **Contrastive Language Model** (CLM): a "System One" model that takes a *situation* and a list of *options* and returns a probability for every option in a single forward pass, without generating text.
+Mini CLM ranks a list of possible answers or actions for a given situation. It returns one probability per option, in the order supplied. The highest probability is the model's choice.
 
-It is a frozen `Qwen3-0.6B` backbone with two small trained heads (a state head and an action head). Both texts are embedded by the backbone, adjusted by their head, and scored by cosine similarity. Only the heads are trained, so the whole pipeline runs on a 6 GB laptop GPU.
+The final scorer is called **`independent`**. A frozen Qwen3-0.6B backbone encodes the text. Two trained heads adapt these vectors: the state head handles the situation, and the action head handles each option. The final readout combines seven signals into one score for each situation–option pair. For example, when scoring Tokyo as the capital of Japan, it uses the question and “Tokyo”. Osaka enters the calculation only when the scores are converted to probabilities across the list.
 
-> Independent re-implementation of the idea from *Contrastive Language Models* (Kwok et al., Stanford / NVIDIA, Sep 2026). It is not the authors' model and does not reproduce their results (they use an 8B backbone, about 60M training pairs and an H100).
+## Use the packaged model
 
-```
-situation --> frozen Qwen3-0.6B --> vector --> state head  --+
-                                                              +--> cosine --> softmax --> probability per option
-option    --> frozen Qwen3-0.6B --> vector --> action head --+
-```
+Set `source` to the folder created by the export command below, or to your Hugging Face repo ID after publishing.
 
 ```python
-import clm
-scorer = clm.Scorer()
-scorer.rank("Question: What is the capital of Japan?", ["Tokyo", "Osaka", "Paris"])
-# {"pre": [...], "mid": [...], "post": [...]}   one probability per option, for each training stage
+import torch
+from transformers import AutoModel, AutoTokenizer
+
+source = "./hf_upload"  # or "YOUR_USERNAME/mini-clm"
+tokenizer = AutoTokenizer.from_pretrained(source)
+model = AutoModel.from_pretrained(
+    source, trust_remote_code=True, dtype=torch.bfloat16
+).to("cuda").eval()
+model.set_tokenizer(tokenizer)
+
+options = ["Tokyo", "Osaka", "Paris"]
+probs = model.rank("Question: What is the capital of Japan?", options)
+print(dict(zip(options, probs)))
+```
+
+Inside the training project, the equivalent call is `clm.Scorer(stages=("independent",)).rank(question, options)["independent"]`. Calling `clm.Scorer()` with its defaults selects the earlier `pre`, `mid`, and `post` stages.
+
+## Package and push to Hugging Face
+
+The exporter combines these inputs into one `model.safetensors` file.
+
+| Source | What the final scorer uses |
+|---|---|
+| `Qwen/Qwen3-0.6B` | Frozen backbone weights, including the token embeddings. |
+| `data/centering.npz` | Average state and action vectors subtracted before applying the heads. |
+| `data/heads_post.pt` | Trained state and action heads. The exporter also saves the stage's score scale. |
+| **`data/heads_independent.pt`** | The checkpoint selected by `--stages independent`. It contains the readout's averages, projections, and scoring weights. The similarly named `data/independent_readout.pt` is unused by this export. |
+
+Run these commands from the project environment. Replace `YOUR_USERNAME` with your Hugging Face account name.
+
+```powershell
+python push_to_hub.py --repo YOUR_USERNAME/mini-clm --stages independent --dry-run
+```
+
+The dry run prepares `hf_upload/` with the weights, `config.json`, `modeling_mini_clm.py`, the tokenizer and chat template, and a generated model card. On CUDA it also compares the packaged scorer with the local scorer on three examples. Edit `MODEL_CARD.md` to change the Hub README for future exports.
+
+To upload, log in with a token that can write to the destination repo. The exporter creates new repos as private by default.
+
+```powershell
+hf auth login
+python push_to_hub.py --repo YOUR_USERNAME/mini-clm --stages independent
 ```
 
 ## Results
 
-Zero-shot accuracy on public multiple-choice benchmarks the model never trained on (full test or validation sets, 95% margin of error in the last column).
+Accuracy on the same 1,000 sampled questions per benchmark for each method. The independent readout uses labeled benchmark training examples to fit its scoring weights and a separate selection set to choose its regularization strength.
 
-| | RACE | BoolQ | ARC-Easy | ARC-Challenge | CommonsenseQA |
-|---|---|---|---|---|---|
-| chance | 25.0% | 50.0% | 25.0% | 25.0% | 20.0% |
-| always the longest option | 30.6% | 62.2% | 26.6% | 27.2% | 21.9% |
-| frozen Qwen vectors (no heads) | 28.6% | 49.1% | 37.5% | 22.1% | 26.8% |
-| **after stage 1 (pre)** | 31.1% | 46.6% | 43.4% | 26.0% | 30.0% |
-| **after stage 2 (mid)** | 30.7% | 47.2% | 43.5% | 25.7% | 29.9% |
-| **after stage 3 (post)** | 30.5% | 45.8% | 44.0% | 25.9% | 31.5% |
-| questions / margin | 4,934 / ±1.3 | 3,270 / ±1.7 | 2,376 / ±2.0 | 1,172 / ±2.5 | 1,221 / ±2.6 |
+| Method | RACE | BoolQ | ARC-Easy | ARC-Challenge | CommonsenseQA |
+|---|---:|---:|---:|---:|---:|
+| Frozen Qwen vectors | 33.5% | 50.2% | 42.7% | 24.6% | 31.9% |
+| Stage 3 (`post`) | 34.9% | 52.6% | 43.3% | 27.4% | 38.1% |
+| Final (`independent`) | 36.2% | 67.4% | 49.1% | 26.8% | 38.4% |
 
-How to read it:
-
-- **It helps where meaning overlaps.** On ARC-Easy the trained heads add about 6 points over the frozen backbone (37.5% to 44.0%), and on CommonsenseQA about 5 points (26.8% to 31.5%).
-- **It does not reason.** ARC-Challenge is at chance. On RACE it matches the "longest option" trick, and on BoolQ it is below the majority-answer baseline (62.2%). Yes/no questions have no option meaning to match.
-- **The three stages are indistinguishable on public data.** Differences between them are inside the margin of error.
+The largest change from `post` was on BoolQ, where the readout answered 674 of 1,000 questions correctly, up from 526. ARC-Challenge accuracy fell from 27.4% to 26.8%. These figures measure answer selection on the sampled questions. Agent-action accuracy is evaluated separately with `eval_stage3.py` for the earlier heads.
 
 ## Speed
 
-One question at a time (batch size 1) on an RTX 3050 6 GB laptop GPU, median / 95th percentile in milliseconds over 200 questions with 4 options each (`python bench_latency.py`). The baseline is the same Qwen3-0.6B scoring each option by log-likelihood with all four options in one batch, the fair version of that method. The 4-pass version is shown for reference only.
-
-| method | RACE (long passages) | ARC-Easy (short questions) |
-|---|---|---|
-| CLM | not measured yet | not measured yet |
-| CLM, option vectors cached (only when the options are known in advance) | not measured yet | not measured yet |
-| **Qwen log-likelihood, 1 batch of 4 (baseline)** | not measured yet | not measured yet |
-| Qwen log-likelihood, 4 passes (reference) | not measured yet | not measured yet |
-
-Fill this table from the output of `python bench_latency.py` (it prints it in Markdown).
-
-The CLM saves time because it reads the situation once instead of once per option, so the gain is largest on long passages and small on short questions. Accuracy against the same baseline is in the accuracy table above.
+Run `python bench_latency.py` to measure median and 95th percentile latency for the methods implemented in that script. The accuracy table above reports no timing measurements.
 
 ## How it was trained
 
@@ -62,7 +76,9 @@ The CLM saves time because it reads the situation once instead of once per optio
 | 2. mid | the same pairs, up to 10 hard negatives each | fine discrimination between plausible answers | 1e-4 |
 | 3. post | agent steps (task + history -> next action), mixed with Q&A replay | decisions in agent settings without forgetting stage 1 | 5e-5 |
 
-Loss: bidirectional InfoNCE with in-batch and mined negatives. Hard negatives come from nearest neighbors in embedding space plus wrong answers written by a small model (`2b_write_negatives.py`).
+For the final readout, `program_independent_readout.py` learns 128-dimensional projections from Q&A training pairs and fits separate scoring weights for yes/no options and other options.
+
+The loss for the three head-training stages is bidirectional InfoNCE with in-batch and mined negatives. Hard negatives come from nearest neighbors in embedding space plus wrong answers written by a small model (`2b_write_negatives.py`).
 
 **Data** (built by `1a` and `1b`, all public): Nemotron-CC Diverse-QA sample and SQuAD 1.1 for Q&A (SQuAD is CC BY-SA 4.0), and `neulab/adp-v2` agent recordings. Check each license before redistributing anything derived from them.
 
@@ -96,12 +112,11 @@ python 5_demo.py                     # try it, or type your own situations
 python benchmark.py                  # public benchmarks + baselines: Qwen log-likelihood, bge-small, all-MiniLM
 python bench_latency.py              # speed at batch size 1: median and p95 per question
 python eval_stage3.py                # did stage 3 learn anything? held-out agent steps, top-1 / top-3
-python push_to_hub.py --repo YOU/mini-clm --dry-run    # prepare a Hugging Face upload
 ```
 
 The embedding recipe lives in one place, `clm.py` (settings block). Changing any of it requires rerunning steps 2 to 4; old vectors and checkpoints are rejected automatically.
 
-### Recipe v2 (fixes that change the numbers above; rerun steps 2-4 and `benchmark.py`)
+### Recipe v2
 
 - **States: `mean+last` pooling.** Mean pooling over a long passage drowned the question, so every question about one RACE passage got nearly the same vector. The last token (`Answer:`) has read the question and is about to predict the answer; it is now averaged in.
 - **Options: the `Answer: ` prefix is no longer pooled.** Qwen is causal, so the prefix tokens see only themselves and their vectors were identical for every option; for a short option like `Tokyo` they were 2 of 3 pooled tokens.
