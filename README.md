@@ -24,23 +24,23 @@ probs = model.rank("Question: What is the capital of Japan?", options)
 print(dict(zip(options, probs)))
 ```
 
-Inside the training project, the equivalent call is `clm.Scorer(stages=("independent",)).rank(question, options)["independent"]`. Calling `clm.Scorer()` with its defaults selects the earlier `pre`, `mid`, and `post` stages.
+Inside the training project, the equivalent call is `clm.Scorer(stages=("independent",)).rank(question, options)["independent"]`.
 
 ## Package and push to Hugging Face
 
-The exporter combines these inputs into one `model.safetensors` file.
+The Hub exposes one model, **`independent`**. The exporter combines these inputs into one `model.safetensors` file.
 
 | Source | What the final scorer uses |
 |---|---|
 | `Qwen/Qwen3-0.6B` | Frozen backbone weights, including the token embeddings. |
 | `data/centering.npz` | Average state and action vectors subtracted before applying the heads. |
-| `data/heads_post.pt` | Trained state and action heads. The exporter also saves the stage's score scale. |
-| **`data/heads_independent.pt`** | The checkpoint selected by `--stages independent`. It contains the readout's averages, projections, and scoring weights. The similarly named `data/independent_readout.pt` is unused by this export. |
+| `data/heads_post.pt` | The final scorer uses the state and action heads learned during training. Only their weights and biases are copied. |
+| **`data/heads_independent.pt`** | The final readout contains the readout's averages, projections, and scoring weights. The similarly named `data/independent_readout.pt` is unused by this export. |
 
 Run these commands from the project environment. Replace `YOUR_USERNAME` with your Hugging Face account name.
 
 ```powershell
-python push_to_hub.py --repo YOUR_USERNAME/mini-clm --stages independent --dry-run
+python push_to_hub.py --repo YOUR_USERNAME/mini-clm --dry-run
 ```
 
 The dry run prepares `hf_upload/` with the weights, `config.json`, `modeling_mini_clm.py`, the tokenizer and chat template, and a generated model card. On CUDA it also compares the packaged scorer with the local scorer on three examples. Edit `MODEL_CARD.md` to change the Hub README for future exports.
@@ -49,20 +49,17 @@ To upload, log in with a token that can write to the destination repo. The expor
 
 ```powershell
 hf auth login
-python push_to_hub.py --repo YOUR_USERNAME/mini-clm --stages independent
+python push_to_hub.py --repo YOUR_USERNAME/mini-clm
 ```
 
 ## Results
 
-Accuracy on the same 1,000 sampled questions per benchmark for each method. The independent readout uses labeled benchmark training examples to fit its scoring weights and a separate selection set to choose its regularization strength.
+Accuracy of the final scorer on 1,000 sampled questions per benchmark. The independent readout uses labeled benchmark training examples to fit its scoring weights and a separate selection set to choose its regularization strength.
 
 | Method | RACE | BoolQ | ARC-Easy | ARC-Challenge | CommonsenseQA |
 |---|---:|---:|---:|---:|---:|
-| Frozen Qwen vectors | 33.5% | 50.2% | 42.7% | 24.6% | 31.9% |
-| Stage 3 (`post`) | 34.9% | 52.6% | 43.3% | 27.4% | 38.1% |
 | Final (`independent`) | 36.2% | 67.4% | 49.1% | 26.8% | 38.4% |
 
-The largest change from `post` was on BoolQ, where the readout answered 674 of 1,000 questions correctly, up from 526. ARC-Challenge accuracy fell from 27.4% to 26.8%. These figures measure answer selection on the sampled questions. Agent-action accuracy is evaluated separately with `eval_stage3.py` for the earlier heads.
 
 ## Speed
 
@@ -85,7 +82,7 @@ The loss for the three head-training stages is bidirectional InfoNCE with in-bat
 ## Lessons from building it
 
 1. **Last-token embeddings of a chat template collapse.** The first version embedded the last token of a ChatML text, which is the newline after `<|im_end|>` and only means "a new turn starts". Every question got almost the same vector (mean pairwise cosine 0.986), so the model could not tell questions apart. Fix: plain text ending in `Answer:`, mean pooling over all tokens, and subtracting the training-set mean vector (centering). Mean cosine fell to about 0.
-2. **An easy metric hid it.** The first test picked among 15 random answers from other documents, which only needs "a name vs a date". It reported 79% while same-type choices were at chance. The model is now judged on hard, same-type negatives, and the training log prints a collapse check every epoch.
+2. **An easy metric hid it.** The first test picked among 15 random answers from other documents, which only needs "a name vs a date". It overstated how well the model could distinguish plausible answers. The model is now judged on hard, same-type negatives, and the training log prints a collapse check every epoch.
 3. **A deep head made the model worse than raw Qwen.** A three-layer head rebuilt the embedding space and squeezed all answers of one kind together. The head is now residual with a zero-initialized last layer, so it starts as raw Qwen and learns small corrections, with lower learning rates.
 
 ## Limitations

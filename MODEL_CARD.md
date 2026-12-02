@@ -20,17 +20,17 @@ Mini CLM ranks candidate answers or actions for a given situation. The frozen `@
 
 ## Package contents
 
-`model.safetensors` contains the backbone, the selected heads, and the centering vectors. For the final `independent` stage, it also contains the readout from `heads_independent.pt`. The tokenizer files and chat template encode the inputs, `config.json` records the scoring settings, and `modeling_mini_clm.py` implements `rank()`.
+`model.safetensors` contains the backbone, the state and action heads, the centering vectors, and the independent readout. Together they form a single scorer. The tokenizer files and chat template encode the inputs, `config.json` records the scoring settings, and `modeling_mini_clm.py` implements `rank()`.
 
 ## Training and evaluation
 
-The state and action heads were trained on question–answer pairs from Nemotron-CC Diverse-QA and SQuAD 1.1, followed by agent steps from `neulab/adp-v2` mixed with Q&A examples. The independent readout uses projections learned from Q&A training pairs. Its scoring weights were fit on labeled benchmark training examples, with a separate selection set used to choose regularization.
+The two heads progressed through three training stages:
 
-### Held-out pairs
+1. **`pre`** learned to match questions and answers from Nemotron-CC Diverse-QA and SQuAD 1.1.
+2. **`mid`** used harder incorrect answers to distinguish plausible choices.
+3. **`post`** mixed agent decisions from `neulab/adp-v2` with Q&A examples.
 
-These accuracies describe the indicated heads. The Q&A and agent columns ask the model to select one correct option among 16. Tricky Q&A uses plausible wrong answers.
-
-@@METRICS_TABLE@@
+The final **`independent`** model uses the resulting heads and projections learned from Q&A training pairs. Its scoring weights were fit on labeled benchmark training examples, with a separate selection set used to choose regularization.
 
 @@BENCHMARKS@@
 

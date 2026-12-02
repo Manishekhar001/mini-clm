@@ -23,8 +23,6 @@ Run:
     python push_to_hub.py --repo YOUR_USERNAME/mini-clm              # upload as a PRIVATE repo (the safe default)
     python push_to_hub.py --repo YOUR_USERNAME/mini-clm --public     # make it public
     python push_to_hub.py --repo YOUR_USERNAME/mini-clm --license apache-2.0   # add a license line to the model card
-    python push_to_hub.py --repo YOUR_USERNAME/mini-clm --all-stages  # pre, mid, post and independent (default: independent only)
-    python push_to_hub.py --repo YOUR_USERNAME/mini-clm --with-code  # also upload the project scripts in project_code/
 
 Check the licenses of your training data before you make the repo public (see the model card notes).
 """
@@ -42,10 +40,6 @@ import clm
 HERE = os.path.dirname(os.path.abspath(__file__))
 STAGE_DIR = os.path.join(HERE, "hf_upload")          # the folder that gets uploaded (made fresh every run)
 MODELING_FILE = "modeling_mini_clm.py"               # must sit next to this script
-CODE_FILES = ["clm.py", "independent_readout.py", "5_demo.py", "demo_cases.json", "benchmark.py", "baselines.py",
-              "paired_test.py", "requirements.txt"]   # only uploaded with --with-code, into project_code/
-HEAD_STAGES = ("pre", "mid", "post")                 # stages that have their own pair of heads
-ALL_STAGES = HEAD_STAGES + ("independent",)          # 'independent' = the 'post' heads + a small readout
 BENCH_ORDER = ["race", "boolq", "arc-easy", "arc-challenge", "csqa"]
 READOUT_NAMES = ("state_mean", "state_proj", "action_mean", "action_proj", "mean_query", "weights")
 # Must be the same text as in independent_readout.question_ids(). The check before uploading catches a mismatch.
@@ -88,12 +82,8 @@ def load_readout():
     return ck
 
 
-def percent(x):
-    return f"{x:.1%}" if isinstance(x, (int, float)) else "n/a"
-
-
 # ================================== BUILD THE MODEL FOLDER ==================================
-def build_model_files(infos, readout, stages, default_stage):
+def build_model_files(post, readout):
     """Write model.safetensors, config.json and the tokenizer into STAGE_DIR. Returns the "mini_clm" settings block."""
     import torch
     from safetensors.torch import save_file
@@ -106,21 +96,10 @@ def build_model_files(infos, readout, stages, default_stage):
         raise SystemExit("Unexpected backbone weight names (no 'embed_tokens.weight'); the packaged file would not load.")
 
     # The heads, kept in float32 exactly as they were trained.
-    in_dims, widths = set(), set()
-    head_stages = [s for s in HEAD_STAGES if s in infos]
-    for stage in head_stages:
-        ck = infos[stage]
-        in_dims.add(int(ck["in_dim"]))
-        widths.add(int(ck["width"]))
-        for side in ("state_head", "action_head"):
-            for key, value in ck[side].items():
-                tensors[f"heads.{stage}.{side}.{key}"] = value.float().clone().contiguous()
-        if ck["log_scale"].numel() != 1:
-            raise SystemExit(f"The temperature of stage '{stage}' has {ck['log_scale'].numel()} values, expected 1.")
-        tensors[f"heads.{stage}.log_scale"] = ck["log_scale"].float().reshape(()).clone()
-    if len(in_dims) != 1 or len(widths) != 1:
-        raise SystemExit(f"The stages disagree on the head size (in_dim {in_dims}, width {widths}).")
-    if int(next(iter(in_dims))) != backbone.config.hidden_size:
+    for side in ("state_head", "action_head"):
+        for key, value in post[side].items():
+            tensors[f"heads.{side}.{key}"] = value.float().clone().contiguous()
+    if int(post["in_dim"]) != backbone.config.hidden_size:
         raise SystemExit("The heads do not match the backbone's hidden size.")
 
     # The averages subtracted from every vector at inference.
@@ -130,16 +109,15 @@ def build_model_files(infos, readout, stages, default_stage):
         tensors["centering.action_mean"] = torch.from_numpy(np.asarray(action_mean, dtype=np.float32)).clone()
 
     readout_shapes = {}
-    if "independent" in stages:
-        for name in READOUT_NAMES:
-            value = torch.as_tensor(readout[name]).float().clone().contiguous()
-            tensors[f"readout.{name}"] = value
-            readout_shapes[name] = list(value.shape)
+    for name in READOUT_NAMES:
+        value = torch.as_tensor(readout[name]).float().clone().contiguous()
+        tensors[f"readout.{name}"] = value
+        readout_shapes[name] = list(value.shape)
 
     mini_clm = {
         "base_model": clm.MODEL_NAME, "recipe": clm.RECIPE, "recipe_id": clm.RECIPE_ID, "head_arch": clm.HEAD_ARCH,
-        "in_dim": int(next(iter(in_dims))), "head_width": int(next(iter(widths))),
-        "head_stages": head_stages, "stages": list(stages), "default_stage": default_stage,
+        "in_dim": int(post["in_dim"]), "head_width": int(post["width"]),
+        "stages": ["independent"], "default_stage": "independent",
         "state_mode": clm.STATE_MODE, "state_suffix": clm.STATE_SUFFIX, "action_prefix": clm.ACTION_PREFIX,
         "state_pooling": clm.STATE_POOLING, "action_pooling": clm.ACTION_POOLING,
         "skip_action_prefix": clm.SKIP_ACTION_PREFIX, "center": bool(clm.CENTER),
@@ -168,7 +146,7 @@ def build_model_files(infos, readout, stages, default_stage):
 
 
 # ================================== CHECK BEFORE UPLOADING ==================================
-def verify_package(stages):
+def verify_package():
     """Load the packaged folder like a stranger would and compare it with the local clm.Scorer."""
     import torch
     from transformers import AutoModel, AutoTokenizer
@@ -177,8 +155,8 @@ def verify_package(stages):
         print("\nCHECK SKIPPED: no CUDA GPU here, so the local clm.Scorer cannot run. The package was NOT compared.")
         return
     print("\nChecking the package against your local clm.Scorer ...")
-    scorer = clm.Scorer(tuple(stages))
-    reference = {stage: [scorer.rank(state, options)[stage] for state, options in CHECK_CASES] for stage in stages}
+    scorer = clm.Scorer(("independent",))
+    reference = [scorer.rank(state, options)["independent"] for state, options in CHECK_CASES]
     del scorer
     gc.collect()
     torch.cuda.empty_cache()
@@ -187,13 +165,10 @@ def verify_package(stages):
     model = AutoModel.from_pretrained(STAGE_DIR, trust_remote_code=True, dtype=torch.bfloat16).to("cuda").eval()
     model.set_tokenizer(tok)
     worst = 0.0
-    for stage in stages:
-        stage_worst = 0.0
-        for (state, options), want in zip(CHECK_CASES, reference[stage]):
-            got = model.rank(state, options, stage=stage)
-            stage_worst = max(stage_worst, max(abs(a - b) for a, b in zip(got, want)))
-        print(f"  stage '{stage}': largest probability difference {stage_worst:.5f}")
-        worst = max(worst, stage_worst)
+    for (state, options), want in zip(CHECK_CASES, reference):
+        got = model.rank(state, options)
+        worst = max(worst, max(abs(a - b) for a, b in zip(got, want)))
+    print(f"  independent: largest probability difference {worst:.5f}")
     del model
     gc.collect()
     torch.cuda.empty_cache()
@@ -207,35 +182,21 @@ def verify_package(stages):
 def benchmark_section():
     """A results table built from results/correct_*.npz (written by benchmark.py). Empty text if there are none."""
     folder = os.path.join(HERE, "results")
-    tables, sizes = {}, {}
+    rows = []
     for name in BENCH_ORDER:
         path = os.path.join(folder, f"correct_{name}.npz")
         if os.path.exists(path):
-            data = np.load(path)
-            tables[name] = {key: float(data[key].mean()) for key in data.files}
-            sizes[name] = len(data[data.files[0]])
-    if not tables:
+            with np.load(path) as data:
+                if "after 'independent'" in data:
+                    correct = data["after 'independent'"]
+                    rows.append(f"| {name} | {len(correct):,} | {correct.mean():.1%} |")
+    if not rows:
         return ""
-    names = list(tables)
-    labels = []
-    for name in names:
-        labels += [key for key in tables[name] if key not in labels]
-    lines = ["| method | " + " | ".join(names) + " |", "|---|" + "---|" * len(names)]
-    for label in labels:
-        lines.append(f"| {label} | " + " | ".join(percent(tables[n].get(label)) for n in names) + " |")
-    n_text = ", ".join(f"{n}: {sizes[n]}" for n in names)
-    return ("Accuracy on public multiple-choice benchmarks (random questions, the same ones for every row; "
-            f"questions per benchmark - {n_text}). With about 1000 questions one number has a margin of roughly +/-3 points, so "
-            "gaps of a few points are noise. `paired_test.py` compares two rows question by question.\n\n"
-            + "\n".join(lines) + "\n")
+    return "\n".join(["## Final model accuracy", "", "| Benchmark | Questions | Independent |",
+                      "|---|---:|---:|", *rows])
 
 
-def usage_section(repo, default_stage, stages):
-    if len(stages) > 1:
-        stage_lines = (f"model.rank(question, options, stage=\"{stages[0]}\")                  # a specific stage\n"
-                       "model.rank(question, options, stage=\"all\")                   # {stage: probabilities} for every stage\n")
-    else:
-        stage_lines = ""
+def usage_section(repo):
     return ("```python\n"
             "import torch\n"
             "from transformers import AutoModel, AutoTokenizer\n\n"
@@ -246,12 +207,9 @@ def usage_section(repo, default_stage, stages):
             "question = \"Question: What is the capital of Japan?\"\n"
             "options = [\"Tokyo\", \"Osaka\", \"Paris\"]\n"
             "probs = model.rank(question, options)\n"
-            f"print(probs)                                  # one probability per option (stage '{default_stage}')\n"
-            + stage_lines +
+            "print(probs)  # one probability per option, in input order\n"
             "model.rank_many([question], [options])     # many situations at once\n"
             "```\n\n"
-            f"Stage in this model: {', '.join(f'`{s}`' for s in stages)}"
-            + (" (it is built on the `post` heads, which are stored inside the weights). " if stages == ["independent"] else ". ") +
             "A recent `transformers` is needed (the `dtype=` argument; older versions call it `torch_dtype=`). "
             "A GPU is recommended. `trust_remote_code=True` runs `modeling_mini_clm.py` from this repo, so read it first.\n\n"
             "The model is a normal `Qwen3Model` (calling `model(input_ids=...)` gives Qwen's hidden states) with the trained heads attached. "
@@ -259,85 +217,24 @@ def usage_section(repo, default_stage, stages):
             "Bare questions with no context are out-of-distribution and score worse.\n")
 
 
-def model_card(repo, infos, mini_clm, license_id):
-    """The README.md shown on the model page. Uses MODEL_CARD.md when it has an @@USAGE@@ token, else the built-in card."""
-    stages, default_stage = mini_clm["stages"], mini_clm["default_stage"]
+def model_card(repo, license_id):
+    """Render the model card for the final independent scorer."""
     recipe = (f"- Backbone: `{clm.MODEL_NAME}` (frozen, its weights are inside this repo)\n"
               f"- Situation text: `{clm.STATE_MODE}` mode, suffix `{clm.STATE_SUFFIX!r}`\n"
               f"- Option text prefix: `{clm.ACTION_PREFIX!r}`\n"
               f"- Pooling: `state:{clm.STATE_POOLING},action:{clm.ACTION_POOLING}`; centering: `{clm.CENTER}` (averages stored in the weights)\n"
               f"- Head: residual MLP (`{clm.HEAD_ARCH}`), width {clm.HEAD_WIDTH}\n"
               f"- Recipe id: `{clm.RECIPE_ID}`")
-    table = ["| heads | Q&A (1 of 16) | Tricky Q&A | Agent (1 of 16) |", "|---|---|---|---|"]
-    for stage, ck in infos.items():
-        m = ck.get("metrics", {})
-        table.append(f"| {stage} | {percent(m.get('qa_acc'))} | {percent(m.get('tricky_acc'))} | {percent(m.get('agent_acc'))} |")
     fills = {"@@LICENSE_LINE@@": f"license: {license_id}" if license_id else "", "@@BASE_MODEL@@": clm.MODEL_NAME, "@@REPO@@": repo,
-             "@@RECIPE@@": recipe, "@@METRICS_TABLE@@": "\n".join(table), "@@USAGE@@": usage_section(repo, default_stage, stages),
+             "@@RECIPE@@": recipe, "@@USAGE@@": usage_section(repo),
              "@@BENCHMARKS@@": benchmark_section()}
 
     template_path = os.path.join(HERE, "MODEL_CARD.md")
-    if os.path.exists(template_path):
-        with open(template_path, encoding="utf-8") as f:
-            text = f.read()
-        if "@@USAGE@@" in text:
-            for token, value in fills.items():
-                text = text.replace(token, value)
-            return text
-        print("(MODEL_CARD.md has no @@USAGE@@ token, so it still describes the old loading. Using the built-in model card instead.)")
-
-    lines = ["---"]
-    if license_id:
-        lines.append(f"license: {license_id}")
-    lines.append(f"base_model: {clm.MODEL_NAME}")
-    lines.append("library_name: transformers")
-    lines.append("tags:\n- custom_code\n- contrastive-learning\n- system-one\n- decision-making\n- action-scoring")
-    lines.append("---\n")
-    lines.append("# Mini CLM (a small Contrastive Language Model)\n")
-    lines.append("A small, from-scratch version of the *Contrastive Language Model* idea: instead of writing text, the model "
-                 "takes a **situation** and a list of **options**, and returns a probability for every option in one pass.\n")
-    lines.append(f"This repo is **one complete model: the `{clm.MODEL_NAME}` weights plus the trained heads**, in a single "
-                 "`model.safetensors`. Both texts are embedded by the Qwen backbone, adjusted by a small head, and scored with "
-                 "cosine similarity. Only the heads were trained; Qwen itself was never changed.\n")
-    lines.append("## How to use\n")
-    lines.append(fills["@@USAGE@@"])
-    lines.append("## Embedding recipe\n")
-    lines.append(recipe + "\n")
-    lines.append("## Training (three stages, then a readout)\n")
-    if stages == ["independent"]:
-        lines.append("The model in this repo is the final stage, **independent**. It is built on the stage-3 (`post`) heads, which "
-                     "went through the first three stages:\n")
-    lines.append("1. **pre** - question/answer pairs with a few hard negatives each.\n"
-                 "2. **mid** - the same pairs with up to 10 hard negatives per question (plausible wrong answers).\n"
-                 "3. **post** - 60% agent decisions + 40% question/answer replay, temperature frozen.\n"
-                 "4. **independent** - a small readout on top of the `post` heads that scores every option on its own.\n")
-    lines.append("Loss: bidirectional InfoNCE (see the original CLM work, below).\n")
-    lines.append("## Results on held-out pairs (same data distribution as training)\n")
-    if stages == ["independent"]:
-        lines.append("These are the numbers of the `post` heads that the `independent` stage is built on.\n")
-    lines.append(fills["@@METRICS_TABLE@@"])
-    lines.append("\n'Q&A (1 of 16)' uses random wrong answers and is easy. 'Tricky Q&A' uses plausible wrong answers and is the "
-                 "number to trust.\n")
-    bench = fills["@@BENCHMARKS@@"]
-    if bench:
-        lines.append("## Public benchmarks\n")
-        lines.append(bench)
-    lines.append("## Limitations\n")
-    lines.append("- It compares the *meaning* of a situation with the meaning of each option. It does **no step-by-step reasoning**, "
-                 "so questions that need arithmetic or noticing that something is *missing* are often wrong, sometimes with high confidence.\n"
-                 "- It was trained on a narrow mix (web/Wikipedia-style question answering and agent steps). Other kinds of decisions "
-                 "(games, policies, scoring) are out-of-distribution.\n"
-                 "- One situation, one question, 2+ options. There is no numeric 'score' output.\n"
-                 "- Probabilities are not calibrated. Do not use it for decisions where a wrong answer is costly.\n")
-    lines.append("## Data and license notes\n")
-    lines.append("The Q&A pairs come from public datasets (by default NVIDIA Nemotron-CC Diverse-QA sample and SQuAD 1.1, which is "
-                 "CC BY-SA 4.0), and the agent pairs from `neulab/adp-v2`. **Check each dataset's license before choosing this repo's "
-                 "license**, and edit this section to match what you actually used. The backbone is `" + clm.MODEL_NAME + "`, whose "
-                 "weights are included here; check its license too.\n")
-    lines.append("## Credit\n")
-    lines.append("Inspired by *Contrastive Language Models* (Kwok et al., Stanford / NVIDIA, 2026). This is an independent small-scale "
-                 "re-implementation, not the authors' model.\n")
-    return "\n".join(lines)
+    with open(template_path, encoding="utf-8") as f:
+        card = f.read()
+    for token, value in fills.items():
+        card = card.replace(token, value)
+    return card
 
 
 # ======================================== MAIN ========================================
@@ -347,10 +244,7 @@ def main():
     parser.add_argument("--public", action="store_true", help="make the repo public (default: private)")
     parser.add_argument("--dry-run", action="store_true", help="build and check ./hf_upload but upload nothing")
     parser.add_argument("--skip-check", action="store_true", help="do not compare the package with clm.Scorer (not recommended)")
-    parser.add_argument("--with-code", action="store_true", help="also upload the project scripts, in project_code/")
-    parser.add_argument("--stages", nargs="+", choices=ALL_STAGES, default=None,
-                        help="stages to include (default: only 'independent', the best one)")
-    parser.add_argument("--all-stages", action="store_true", help="include every trained stage (pre, mid, post, independent)")
+    parser.add_argument("--stages", choices=["independent"], help=argparse.SUPPRESS)
     parser.add_argument("--license", default=None, help="license id for the model card, e.g. apache-2.0 (left out if not given)")
     parser.add_argument("--token", default=None, help="Hugging Face token (default: your saved login or HF_TOKEN)")
     parser.add_argument("--message", default="Upload mini CLM: Qwen backbone + trained heads as one model", help="commit message")
@@ -362,25 +256,11 @@ def main():
     if not os.path.exists(os.path.join(HERE, MODELING_FILE)):
         raise SystemExit(f"{MODELING_FILE} must be in the same folder as this script.")
 
-    # 1. Which stages exist and are valid?
-    if args.all_stages:
-        wanted = list(ALL_STAGES)
-    elif args.stages:
-        wanted = args.stages
-    else:
-        wanted = ["independent"] if os.path.exists(clm.ckpt_path("independent")) else list(ALL_STAGES)
-    infos, readout = {}, None
-    for stage in HEAD_STAGES:
-        if os.path.exists(clm.ckpt_path(stage)) and (stage in wanted or ("independent" in wanted and stage == "post")):
-            infos[stage] = load_checkpoint_info(stage)
-    if "independent" in wanted and os.path.exists(clm.ckpt_path("independent")):
-        if "post" not in infos:
-            raise SystemExit("The 'independent' stage is built on the 'post' heads, but heads_post.pt was not found.")
-        readout = load_readout()
-    stages = [s for s in ALL_STAGES if (s in HEAD_STAGES and s in infos and s in wanted) or (s == "independent" and readout is not None)]
-    if not stages:
-        raise SystemExit("No trained stages found in data/. Run `python 4_train.py --stage all` first.")
-    default_stage = "independent" if "independent" in stages else stages[-1]
+    for stage in ("independent", "post"):
+        if not os.path.isfile(clm.ckpt_path(stage)):
+            raise SystemExit(f"The final scorer requires {clm.ckpt_path(stage)}.")
+    readout = load_readout()
+    post = load_checkpoint_info("post")
     if clm.CENTER and not os.path.exists(clm.CENTER_PATH):
         raise SystemExit(f"{clm.CENTER_PATH} is missing but CENTER is on in clm.py; the model cannot be used without it. Rerun 2_embed.py.")
 
@@ -388,27 +268,19 @@ def main():
     if os.path.exists(STAGE_DIR):
         shutil.rmtree(STAGE_DIR)
     os.makedirs(STAGE_DIR)
-    mini_clm = build_model_files(infos, readout, stages, default_stage)
-    if args.with_code:
-        os.makedirs(os.path.join(STAGE_DIR, "project_code"))
-        for name in CODE_FILES:
-            source = os.path.join(HERE, name)
-            if os.path.exists(source):
-                shutil.copy2(source, os.path.join(STAGE_DIR, "project_code", name))
-            else:
-                print(f"(skipping {name}: not found)")
+    build_model_files(post, readout)
 
     # 3. Check it, then write the model card.
     if args.skip_check:
         print("\nCheck skipped (--skip-check).")
     else:
-        verify_package(stages)
+        verify_package()
     repo = args.repo
     with open(os.path.join(STAGE_DIR, "README.md"), "w", encoding="utf-8") as f:
-        f.write(model_card(repo, infos, mini_clm, args.license))
+        f.write(model_card(repo, args.license))
 
     total_mb = sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(STAGE_DIR) for f in fs) / 1024 ** 2
-    print(f"\nPrepared {STAGE_DIR} ({total_mb:.0f} MB), stages: {', '.join(stages)} (default: {default_stage})")
+    print(f"\nPrepared {STAGE_DIR} ({total_mb:.0f} MB), final model: independent")
     for d, _, fs in os.walk(STAGE_DIR):
         for f in sorted(fs):
             print("  ", os.path.relpath(os.path.join(d, f), STAGE_DIR))
@@ -432,7 +304,7 @@ def main():
     if "/" not in repo:
         repo = f"{user}/{repo}"
         with open(os.path.join(STAGE_DIR, "README.md"), "w", encoding="utf-8") as f:     # rewrite with the full repo id
-            f.write(model_card(repo, infos, mini_clm, args.license))
+            f.write(model_card(repo, args.license))
     print(f"\nLogged in as {user}. Uploading to {repo} ({'public' if args.public else 'private'}) ...")
     api.create_repo(repo_id=repo, repo_type="model", private=not args.public, exist_ok=True, token=token)
     api.upload_folder(folder_path=STAGE_DIR, repo_id=repo, repo_type="model", commit_message=args.message, token=token)

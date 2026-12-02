@@ -10,7 +10,7 @@ Load it with:
     model.rank("Question: What is the capital of Japan?", ["Tokyo", "Osaka", "Paris"])
 
 The class IS a Qwen3Model (same weights, same forward), with a few extra small modules:
-    heads       one pair of trained heads (state head + action head + temperature) per stage
+    heads       the state and action heads used by the final scorer
     centering   the average state / action vector of the training data
     readout     the small readout used by the 'independent' stage
 The text recipe (how a situation / option becomes token ids and then one vector) is a copy of clm.py. It lives in
@@ -42,7 +42,6 @@ class MiniCLMHeadPair(nn.Module):
         super().__init__()
         self.state_head = MiniCLMHead(dim, width)
         self.action_head = MiniCLMHead(dim, width)
-        self.log_scale = nn.Parameter(torch.zeros(()), requires_grad=False)   # the learned temperature (log)
 
 
 class MiniCLMCentering(nn.Module):
@@ -95,9 +94,9 @@ class MiniCLMModel(Qwen3Model):
         super().__init__(config)
         cfg = config.mini_clm
         dim, width = cfg["in_dim"], cfg["head_width"]
-        self.heads = nn.ModuleDict({stage: MiniCLMHeadPair(dim, width) for stage in cfg["head_stages"]})
+        self.heads = MiniCLMHeadPair(dim, width)
         self.centering = MiniCLMCentering(dim) if cfg["center"] else None
-        self.readout = MiniCLMReadout(cfg["readout_shapes"]) if "independent" in cfg["stages"] else None
+        self.readout = MiniCLMReadout(cfg["readout_shapes"])
         # Qwen initializes before these modules exist. Set the precision policy once they are attached.
         self._keep_in_fp32_modules = [name for name in ("heads", "centering", "readout")
                                       if getattr(self, name) is not None]
@@ -249,9 +248,8 @@ class MiniCLMModel(Qwen3Model):
         ro = {name: getattr(self.readout, name).detach().float().cpu() for name in MiniCLMReadout.NAMES}
         query = self._embed(tok, [self._question_ids(tok, s) for s in states], "last", batch_size=batch_size).float()
         first, bag = self._option_vectors(tok, texts)
-        post = self.heads["post"]                                   # the 'independent' stage builds on the 'post' heads
-        post_s = self._apply_head(post.state_head, S).cpu()
-        post_a = self._apply_head(post.action_head, A).cpu()
+        post_s = self._apply_head(self.heads.state_head, S).cpu()
+        post_a = self._apply_head(self.heads.action_head, A).cpu()
         zs = _project(S.cpu(), ro["state_mean"], ro["state_proj"])
         za = _project(A.cpu(), ro["action_mean"], ro["action_proj"])
         logits = []
@@ -267,16 +265,12 @@ class MiniCLMModel(Qwen3Model):
         """Score many situations at once. states[i] goes with options_list[i].
 
         Returns one list of probabilities per situation (each list adds up to 1).
-        stage: one of config.mini_clm["stages"] (default: config.mini_clm["default_stage"]); "all" returns {stage: result}."""
-        cfg = self.config.mini_clm
+        The independent scorer is the only available model."""
+        if stage not in (None, "independent", "all"):
+            raise ValueError("This model only supports the independent scorer.")
         tok = self._tokenizer()
         states = list(states)
         options_list = [list(o) for o in options_list]
-        stage = stage or cfg["default_stage"]
-        chosen = list(cfg["stages"]) if stage == "all" else [stage]
-        for s in chosen:
-            if s not in cfg["stages"]:
-                raise ValueError(f"stage '{s}' is not in this model. Available: {cfg['stages']}")
 
         texts, index, rows = [], {}, []                              # every distinct option text is embedded once
         for options in options_list:
@@ -290,18 +284,9 @@ class MiniCLMModel(Qwen3Model):
 
         S = self._state_vectors(tok, states, batch_size)
         A = self._action_vectors(tok, texts, batch_size)
-        result = {}
-        for s in chosen:
-            if s == "independent":
-                logits = self._independent_logits(tok, states, texts, rows, S, A, batch_size)
-            else:
-                pair = self.heads[s]
-                scale = pair.log_scale.detach().float().exp().clamp(max=100.0)
-                zs = self._apply_head(pair.state_head, S)
-                za = self._apply_head(pair.action_head, A)
-                logits = [scale * (za[r] @ zs[i]) for i, r in enumerate(rows)]
-            result[s] = [l.softmax(-1).tolist() for l in logits]
-        return result if stage == "all" else result[stage]
+        logits = self._independent_logits(tok, states, texts, rows, S, A, batch_size)
+        probabilities = [scores.softmax(-1).tolist() for scores in logits]
+        return {"independent": probabilities} if stage == "all" else probabilities
 
     def rank(self, state, options, stage=None, batch_size=8):
         """One situation, a list of options -> one probability per option (in the order given).
